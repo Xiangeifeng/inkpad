@@ -194,6 +194,14 @@ button:disabled:hover{border-color:transparent!important;color:var(--ink)!import
 #canvas-area{flex:1;position:relative;overflow:auto;display:flex;justify-content:flex-start;align-items:flex-start;padding:20px 20px 50px;touch-action:none;overscroll-behavior:contain;}
 #paper-outer{position:relative;flex:none;}
 #paper-wrap{position:relative;box-sizing:content-box;width:1000px;min-height:1300px;background-color:#ffffff;transform-origin:top left;border:1px solid #d4cec2;border-radius:2px;box-shadow:0 1px 3px rgba(60,40,20,.06),0 8px 24px rgba(60,40,20,.06);touch-action:none;}
+/* 无限画布：纸张右/下方的滚动跑道（透明，只贡献滚动范围；autoExtend 关闭时 JS 把尺寸归零） */
+#canvas-runway{flex:none;width:0;height:0;pointer-events:none;}
+/* 无限画布：延续纸面。位于真实纸张下层，向纸外多铺一段同底色/同背景纹理的纸，
+   让右/下边缘不再是硬性的“纸到此为止”；不参与坐标、导出和画布 backing。 */
+#paper-seam{display:none;position:absolute;left:0;top:0;z-index:-1;pointer-events:none;background:inherit;}
+/* 自动延伸开启时：纸张不再是带边框/阴影的固定矩形，只是继续往下/往右铺开的纸面 */
+body.auto-extend-on #paper-seam{display:block;}
+body.auto-extend-on #paper-wrap{border-color:transparent;border-radius:0;box-shadow:none;}
 
 /* 纸张背景 */
 #paper-wrap.bg-ruled{background-image:repeating-linear-gradient(transparent,transparent 39px,#ede8de 39px,#ede8de 40px);}
@@ -394,6 +402,7 @@ body.ai-hidden #ai-show{display:inline-flex;}
 
 /* 状态栏（OneNote 式：极简） */
 #statusbar{height:22px;background:var(--title-bg);border-top:1px solid var(--line);color:var(--muted);display:flex;align-items:center;gap:8px;padding:0 12px;font-size:10.5px;flex:none;user-select:none;}
+#status-size.infinite{color:var(--accent-strong);font-weight:600;}
 .sb-sep{width:1px;height:11px;background:var(--line2);}
 .sb-spacer{flex:1;}
 
@@ -615,3 +624,16 @@ body.ai-hidden #ai-show{display:inline-flex;}
 .backlink-label{font-size:11px;color:#2563eb;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .backlink-snippet{font-size:11px;color:#6a6058;line-height:1.45;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word;}
 .backlinks-empty{padding:14px 12px;text-align:center;color:var(--muted);font-size:11.5px;line-height:1.6;}
+
+/* ===== 可拖动分栏把手（左侧笔记本栏 / 右侧页面栏 / AI 面板） ===== */
+.pane-resizer{flex:0 0 6px;width:6px;position:relative;background:transparent;cursor:col-resize;touch-action:none;-webkit-user-select:none;user-select:none;outline:none;z-index:8;}
+.pane-resizer::before{content:"";position:absolute;top:0;bottom:0;left:50%;width:1px;margin-left:-.5px;background:rgba(139,94,60,.16);transition:background-color .12s ease,width .12s ease,margin-left .12s ease;}
+.pane-resizer::after{content:"";position:absolute;top:50%;left:50%;width:3px;height:28px;margin:-14px 0 0 -1.5px;border-radius:99px;background:rgba(139,94,60,.32);transition:background-color .12s ease,height .12s ease,margin-top .12s ease;}
+.pane-resizer:hover::before,.pane-resizer:focus-visible::before,.pane-resizer.dragging::before{background:var(--accent);width:2px;margin-left:-1px;}
+.pane-resizer:hover::after,.pane-resizer:focus-visible::after,.pane-resizer.dragging::after{background:var(--accent);height:42px;margin-top:-21px;}
+.pane-resizer.dragging::before{box-shadow:0 0 0 2px rgba(139,94,60,.14);}
+.pane-resizer:focus-visible{background:var(--accent-softer);}
+body.pane-resizing,body.pane-resizing *{cursor:col-resize !important;-webkit-user-select:none !important;user-select:none !important;}
+/* 对应栏不可见时（全屏视图 / AI 折叠）隐藏把手，避免留下无法调整的空隙与热区 */
+body.focus-mode #resizer-notebook,body.focus-mode #resizer-pagetabs{display:none;}
+body.ai-hidden #resizer-ai{display:none;}

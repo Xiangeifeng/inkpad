@@ -7,6 +7,9 @@
   const overlay = document.getElementById('overlay');
   const octx = overlay.getContext('2d');
   const paperWrap = document.getElementById('paper-wrap');
+  const paperOuter = document.getElementById('paper-outer');
+  const runway = document.getElementById('canvas-runway');
+  const paperSeam = document.getElementById('paper-seam');
   const textLayer = document.getElementById('text-layer');
   const aiLog = document.getElementById('ai-log');
   const saveStatus = document.getElementById('save-status');
@@ -38,6 +41,15 @@
   const PAGE_EXTEND_CHUNK = 600;       // 手动延伸 / 自动延伸的最小增量（逻辑 px）
   const PAGE_EXTEND_TRIGGER = 32;      // 笔画距右/下边缘多近时触发自动延伸
   const PAGE_EXTEND_MARGIN = 120;      // 内容适配页面时在右/下保留的留白
+  // ---------- 无限画布（滚动驱动延伸 / 画到边缘自动滚动） ----------
+  // 纸张逻辑范围之外留一段“跑道”，让滚轮、滚动条、触控板/触摸双指平移在到达纸张边缘前
+  // 仍有真实的滚动行程；滚动接近/越过纸张右/下边缘时再把纸向后延伸。跑道与延续纸面都按
+  // zoom 缩放，所以 100% / 300% 下行为一致；autoExtend 关闭时两者都收起，退化成固定纸张。
+  const SCROLL_EXTEND_TRIGGER = 96;    // 纸张边缘进入视口多少 CSS px 内就开始加纸
+  const SCROLL_EXTEND_SUPPRESS_MS = 140; // 翻页/缩放/延伸本身造成的 scroll 事件忽略窗口
+  const EDGE_SCROLL_ZONE = 64;         // 绘制时指针距画布视口边缘多少 CSS px 内自动滚动
+  const EDGE_SCROLL_MIN = 3;           // 边缘自动滚动最小速度（CSS px / 60fps 帧）
+  const EDGE_SCROLL_MAX = 24;          // 边缘自动滚动最大速度
   const CANVAS_MAX_PIXELS = 12000000;  // 单张交互画布的最大像素数
   const AUTO_EXTEND_KEY = 'inkpad_auto_extend';
   let autoExtend = localStorage.getItem(AUTO_EXTEND_KEY) !== '0';   // 默认开启
@@ -216,7 +228,7 @@
     saveTrash();
     return entry;
   }
-  // ---------- 本地文件夹持久化（目录由服务端 INKPAD_NOTES_DIR / INKPAD_DATA_HOME 决定） ----------
+// ---------- 本地文件夹持久化（目录由服务端 INKPAD_NOTES_DIR / INKPAD_DATA_HOME 决定） ----------
   let notesDirInfo = { dir: '', path: '' };
   let diskSaveTimer = null, diskSaving = false, diskDirty = false;
   function scheduleDiskSave() {
@@ -284,6 +296,33 @@
     paperWrap.classList.add('bg-' + ebg);
     const sel = document.getElementById('bg-select');
     if (sel) sel.value = ebg;
+    // 无限画布外观：autoExtend 开启时显示延续纸面（seam），并去掉纸张右/下硬边与阴影；
+    // 关闭时恢复固定纸张外观（边框、阴影、无跑道）。
+    document.body.classList.toggle('auto-extend-on', !!autoExtend);
+    updatePaperSeam();
+    updateRunway();
+  }
+  // 延续纸面：逻辑纸张之外多画 PAGE_EXTEND_CHUNK 的纸（不超过硬上限）。它只是视觉上的
+  // “纸张还在继续”，不参与画布 backing / 导出 / 坐标计算；滚动驱动延伸会及时把真实纸张补上。
+  function updatePaperSeam() {
+    if (!paperSeam) return;
+    const pg = curPage();
+    const w = pageWidth(pg), h = pageHeight(pg);
+    const ew = Math.min(PAGE_EXTEND_CHUNK, Math.max(0, PAGE_MAX_W - w));
+    const eh = Math.min(PAGE_EXTEND_CHUNK, Math.max(0, PAGE_MAX_H - h));
+    paperSeam.style.width = (w + ew) + 'px';
+    paperSeam.style.height = (h + eh) + 'px';
+  }
+  // 滚动跑道：与纸张同源、放在 paper-outer 之后，高度 = 纸张当前显示高度 + 下方跑道，
+  // 使横向/纵向都有额外滚动空间；autoExtend 关闭时归零（固定纸张的滚动范围）。
+  function updateRunway() {
+    if (!runway) return;
+    const pg = curPage();
+    const w = pageWidth(pg), h = pageHeight(pg);
+    const rw = autoExtend ? Math.min(PAGE_EXTEND_CHUNK, Math.max(0, PAGE_MAX_W - w)) * zoom : 0;
+    const rh = autoExtend ? Math.min(PAGE_EXTEND_CHUNK, Math.max(0, PAGE_MAX_H - h)) * zoom : 0;
+    runway.style.width = rw + 'px';
+    runway.style.height = ((paperOuter ? paperOuter.offsetHeight : 0) + rh) + 'px';
   }
   // 交互画布 backing 比例：优先设备 DPR，但整张画布的像素数不超过 CANVAS_MAX_PIXELS。
   // 画面按逻辑坐标绘制（setTransform 使用 画布像素 / 逻辑px），所以缩放/延伸/选区/文字/卡片
@@ -334,6 +373,7 @@
     const outer = document.getElementById('paper-outer');
     outer.style.width = Math.round(paperWrap.offsetWidth * zoom) + 'px';
     outer.style.height = Math.round(paperWrap.offsetHeight * zoom) + 'px';
+    updateRunway();
     if (recenter !== false) centerPaper();
     const zl = document.getElementById('status-zoom');
     if (zl) zl.textContent = '缩放 ' + Math.round(zoom * 100) + '%';
@@ -354,11 +394,15 @@
     const now = performance.now();
     if (now - lastLimitToastAt < 1500) return;
     lastLimitToastAt = now;
-    showToast('页面已达最大尺寸 ' + PAGE_MAX_W + ' × ' + PAGE_MAX_H + ' px，无法继续延伸');
+    showToast('已达无限画布实用上限 ' + PAGE_MAX_W + ' × ' + PAGE_MAX_H + ' px，无法继续延伸');
   }
   function setAutoExtend(on) {
     autoExtend = !!on;
     try { localStorage.setItem(AUTO_EXTEND_KEY, autoExtend ? '1' : '0'); } catch (e) {}
+    document.body.classList.toggle('auto-extend-on', autoExtend);
+    updatePaperSeam();
+    updateRunway();
+    updateStatus();   // 状态栏在“∞ 无限画布”与固定纸张尺寸之间切换
   }
   // 纯记录层面：只向右/向下增长到能容纳 maxX / maxY（+留白）。opts:
   //   marginX/marginY  在内容外保留多少留白（默认 PAGE_EXTEND_MARGIN）
@@ -447,6 +491,81 @@
   if (btnExtendRight) btnExtendRight.onclick = () => extendPageManually('right');
   const btnExtendDown = document.getElementById('btn-extend-down');
   if (btnExtendDown) btnExtendDown.onclick = () => extendPageManually('down');
+
+  // ---------- 无限画布：滚动驱动延伸 ----------
+  // 纸张右/下边缘之外留有滚动跑道（#canvas-runway）。用户滚动、拖滚动条、触控板/触摸平移
+  // 到纸张边缘附近时，按“当前视口 + 触发距离 + 至少一个 chunk”向右/下加纸；延伸只改尺寸、
+  // 不改 scrollLeft/scrollTop，所以画面不跳。autoExtend 关闭时本模块完全不介入。
+  let infiniteExtendBusy = false;
+  let scrollExtendSuppressUntil = 0;
+  let lastAreaScrollLeft = 0, lastAreaScrollTop = 0;
+  function markLayoutChange() {
+    // 翻页 / 缩放 / 窗口尺寸变化 / 自己延伸造成的滚动位置钳制，不应被误判成“用户滚动”而扩张纸张。
+    scrollExtendSuppressUntil = Math.max(scrollExtendSuppressUntil, performance.now() + SCROLL_EXTEND_SUPPRESS_MS);
+  }
+  function viewportPaperExtent() {
+    const br = board.getBoundingClientRect();
+    const ar = canvasArea.getBoundingClientRect();
+    const visRight = ar.left + canvasArea.clientWidth;
+    const visBottom = ar.top + canvasArea.clientHeight;
+    const z = zoom || 1;
+    return {
+      right: (visRight - br.left) / z,
+      bottom: (visBottom - br.top) / z,
+      edgeRight: br.left + pageWidth(curPage()) * z - visRight,   // 纸张右缘超出视口右边多少 CSS px
+      edgeBottom: br.top + pageHeight(curPage()) * z - visBottom, // 纸张下缘超出视口底边多少 CSS px
+      atMaxX: canvasArea.scrollLeft + canvasArea.clientWidth >= canvasArea.scrollWidth - 2,
+      atMaxY: canvasArea.scrollTop + canvasArea.clientHeight >= canvasArea.scrollHeight - 2
+    };
+  }
+  // opts.intentX / intentY：本次输入是否真的在向右 / 向下滚动（避免只纵向滚动时无故加宽）。
+  function ensureInfiniteExtent(opts) {
+    opts = opts || {};
+    if (!autoExtend || infiniteExtendBusy) return false;
+    const v = viewportPaperExtent();
+    const trig = SCROLL_EXTEND_TRIGGER / (zoom || 1);
+    const wantX = !!opts.intentX && (v.edgeRight <= SCROLL_EXTEND_TRIGGER || v.atMaxX);
+    const wantY = !!opts.intentY && (v.edgeBottom <= SCROLL_EXTEND_TRIGGER || v.atMaxY);
+    if (!wantX && !wantY) return false;
+    const tx = wantX ? v.right + trig : -Infinity;
+    const ty = wantY ? v.bottom + trig : -Infinity;
+    infiniteExtendBusy = true;
+    try {
+      const r = extendPageForExtent(tx, ty, { marginX: 0, marginY: 0 });
+      if (r.changed) {
+        markLayoutChange();   // 延伸自身可能触发 scroll 事件，忽略它
+        savePages();          // 滚动延伸也持久化（磁盘写入本身有 1.2s 去抖）
+      }
+      return r.changed;
+    } finally {
+      infiniteExtendBusy = false;
+    }
+  }
+  canvasArea.addEventListener('scroll', () => {
+    const sl = canvasArea.scrollLeft, st = canvasArea.scrollTop;
+    // 只把“向右 / 向下”的滚动位移当作延伸意图；向上/向左滚动不会自动加纸。
+    const movedX = sl > lastAreaScrollLeft + 0.5;
+    const movedY = st > lastAreaScrollTop + 0.5;
+    lastAreaScrollLeft = sl; lastAreaScrollTop = st;
+    if (!autoExtend) return;
+    if (performance.now() < scrollExtendSuppressUntil) return;
+    ensureInfiniteExtent({ intentX: movedX, intentY: movedY });
+  }, { passive: true });
+  // 没有可滚动余量 / 滚动条已拖到底时不会再有 scroll 事件：在 wheel 里兜底加纸，
+  // 不 preventDefault，让浏览器随后的默认滚动（含触控板惯性）直接落进新纸。
+  canvasArea.addEventListener('wheel', e => {
+    if (e.ctrlKey || e.metaKey) return;   // Ctrl+滚轮缩放交给上方已有监听
+    if (!autoExtend) return;
+    const wantRight = e.deltaX > 0 || (e.shiftKey && e.deltaY > 0 && e.deltaX === 0);
+    const wantDown = !e.shiftKey && e.deltaY > 0;
+    if (!wantRight && !wantDown) return;
+    const atMaxX = canvasArea.scrollLeft + canvasArea.clientWidth >= canvasArea.scrollWidth - 2;
+    const atMaxY = canvasArea.scrollTop + canvasArea.clientHeight >= canvasArea.scrollHeight - 2;
+    if ((wantRight && atMaxX) || (wantDown && atMaxY)) {
+      ensureInfiniteExtent({ intentX: wantRight, intentY: wantDown });
+    }
+  }, { passive: true });
+
   function applyZoom(next, anchorClient) {
     const prev = zoom;
     zoom = Math.min(3, Math.max(0.5, Math.round(next * 100) / 100));
@@ -454,6 +573,7 @@
     const br = paperWrap.getBoundingClientRect();   // 缩放前位置
     const qx = anchorClient ? (anchorClient.x - br.left) / prev : 0;
     const qy = anchorClient ? (anchorClient.y - br.top) / prev : 0;
+    markLayoutChange();
     layoutZoom();
     localStorage.setItem(ZOOM_KEY, String(zoom));
     // 以鼠标位置为锚点缩放
@@ -477,6 +597,7 @@
   window.addEventListener('resize', () => {
     clearTimeout(window._rz);
     window._rz = setTimeout(() => {
+      markLayoutChange();
       resize();
       centerPaper();
       // P2-B：窗口/DPR 变化时同步调整训练画布，避免模糊或坐标错位
@@ -523,6 +644,7 @@
   }
   function cancelActiveStroke() {
     if (!drawing) return;
+    stopEdgeAutoScroll();
     const id = activeStrokePointerId, type = activeStrokePointerType;
     const ss = strokes();
     const i = ss.indexOf(activeStroke);
@@ -534,6 +656,7 @@
   }
   function cancelLassoInProgress() {
     if (!lassoing) return;
+    stopEdgeAutoScroll();
     const id = lassoPointerId, type = lassoPointerType;
     lassoing = false; lassoPts = [];
     lassoPointerId = null; lassoPointerType = '';
@@ -561,7 +684,8 @@
     const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
     const rect = paperWrap.getBoundingClientRect();
     gesture = { ids: [ids[0], ids[1]], startZoom: zoom, startDist: Math.max(dist, 1),
-                q: { x: (mid.x - rect.left) / zoom, y: (mid.y - rect.top) / zoom } };
+                q: { x: (mid.x - rect.left) / zoom, y: (mid.y - rect.top) / zoom },
+                lastMid: { x: mid.x, y: mid.y } };
     for (const id of ids) {
       const t = touchPointers.get(id);
       if (t) t.blocked = true;
@@ -584,11 +708,20 @@
     const next = clampNum(gesture.startZoom * (dist / gesture.startDist), 0.5, 3);
     const z = Math.round(next * 1000) / 1000;
     const zoomChanged = z !== zoom;
-    if (zoomChanged) { zoom = z; layoutZoom(); }
+    if (zoomChanged) { markLayoutChange(); zoom = z; layoutZoom(); }
     const nr = paperWrap.getBoundingClientRect();
     // 让“手势开始时两指中点下的纸张逻辑点”继续跟随当前两指中点
     canvasArea.scrollLeft += (nr.left + gesture.q.x * zoom) - midX;
     canvasArea.scrollTop += (nr.top + gesture.q.y * zoom) - midY;
+    // 无限画布：双指中点向左上移动 = 内容向右下平移 → 向右/下滚动。直接把“平移意图”
+    // 交给延伸逻辑，不依赖 scroll 事件（捏合时每次指针事件可能短暂改变两指距离并触发
+    // markLayoutChange，抑制窗口恰好会盖住连续平移的 scroll 事件）。
+    if (autoExtend && gesture.lastMid) {
+      const panRight = (gesture.lastMid.x - midX) > 0.5;
+      const panDown = (gesture.lastMid.y - midY) > 0.5;
+      if (panRight || panDown) ensureInfiniteExtent({ intentX: panRight, intentY: panDown });
+    }
+    gesture.lastMid = { x: midX, y: midY };
     if (zoomChanged) repositionSelectionUI();
   }
   // 在捕获阶段统一识别触控手势（先于 #board 的指针处理）
@@ -1364,13 +1497,110 @@
     c.restore();
   }
 
-  function pointFromEvent(e) {
+  function pointFromClient(clientX, clientY, p) {
     const rect = board.getBoundingClientRect();
+    return { x: (clientX - rect.left) / zoom, y: (clientY - rect.top) / zoom,
+             p: (p === undefined || p === null) ? 0.5 : p };
+  }
+  function pointFromEvent(e) {
     let p = 0.5;
     if (e.pressure !== undefined && e.pressure > 0) p = e.pressure;
     else if (e.pointerType === 'pen' && e.pressure) p = e.pressure;
-    return { x: (e.clientX - rect.left) / zoom, y: (e.clientY - rect.top) / zoom, p };
+    return pointFromClient(e.clientX, e.clientY, p);
   }
+
+  // ---------- 无限画布：绘制到视口边缘时自动滚动 ----------
+  // 笔迹（钢笔/荧光笔/橡皮，鼠标/触屏/触控笔）或套索进行中、指针进入 #canvas-area 视口边缘
+  // 的 EDGE_SCROLL_ZONE 内时，用 rAF 滚动画布；滚动后纸张在指针下移动，再按当前指针位置补一个
+  // 逻辑坐标点，笔迹/套索就连续地“往下写”。指针捕获始终留在 #board 上，不会新建笔迹。
+  // 只对进行中的笔迹/套索生效；选区变换（selDrag）不自动滚动，双指手势仍由 P1-C 取消当前笔迹。
+  let edgePointer = { x: 0, y: 0 };
+  let edgeAutoRAF = 0, edgeAutoLastT = 0;
+  function activeEdgeScrollTarget() {
+    if (drawing && activeStrokePointerId != null) return { kind: 'stroke', id: activeStrokePointerId };
+    if (lassoing && lassoPointerId != null) return { kind: 'lasso', id: lassoPointerId };
+    return null;
+  }
+  function edgeScrollSpeed(depth) {
+    return Math.min(EDGE_SCROLL_MAX, EDGE_SCROLL_MIN + Math.max(0, depth) * 0.35);
+  }
+  function edgeScrollVector() {
+    const ar = canvasArea.getBoundingClientRect();
+    const visL = ar.left, visT = ar.top;
+    const visR = ar.left + canvasArea.clientWidth, visB = ar.top + canvasArea.clientHeight;
+    const v = { x: 0, y: 0 };
+    if (edgePointer.x > visR - EDGE_SCROLL_ZONE) v.x = edgeScrollSpeed(edgePointer.x - (visR - EDGE_SCROLL_ZONE));
+    else if (edgePointer.x < visL + EDGE_SCROLL_ZONE) v.x = -edgeScrollSpeed((visL + EDGE_SCROLL_ZONE) - edgePointer.x);
+    if (edgePointer.y > visB - EDGE_SCROLL_ZONE) v.y = edgeScrollSpeed(edgePointer.y - (visB - EDGE_SCROLL_ZONE));
+    else if (edgePointer.y < visT + EDGE_SCROLL_ZONE) v.y = -edgeScrollSpeed((visT + EDGE_SCROLL_ZONE) - edgePointer.y);
+    if (v.x < 0 && canvasArea.scrollLeft <= 0) v.x = 0;
+    if (v.y < 0 && canvasArea.scrollTop <= 0) v.y = 0;
+    return v;
+  }
+  function scheduleEdgeAutoScroll() {
+    if (!autoExtend || !activeEdgeScrollTarget() || edgeAutoRAF) return;
+    const v = edgeScrollVector();
+    if (!v.x && !v.y) return;
+    edgeAutoLastT = 0;
+    edgeAutoRAF = requestAnimationFrame(edgeAutoScrollTick);
+  }
+  function stopEdgeAutoScroll() {
+    if (edgeAutoRAF) { cancelAnimationFrame(edgeAutoRAF); edgeAutoRAF = 0; }
+  }
+  function appendActiveStrokePoint(clientX, clientY) {
+    if (!drawing || !activeStroke) return;
+    const pts = activeStroke.points || (activeStroke.points = []);
+    const last = pts.length ? pts[pts.length - 1] : null;
+    const pt = pointFromClient(clientX, clientY, last ? last.p : 0.5);
+    if (last && Math.abs(last.x - pt.x) < 0.01 && Math.abs(last.y - pt.y) < 0.01) return;
+    let grew = false;
+    if (autoExtend && activeStroke.tool !== 'eraser') {
+      grew = extendPageForExtent(pt.x, pt.y, { marginX: PAGE_EXTEND_TRIGGER, marginY: PAGE_EXTEND_TRIGGER }).changed;
+    }
+    pts.push(pt);
+    if (grew) redraw(); else drawSegment(activeStroke, pts.length - 1);
+  }
+  function appendActiveLassoPoint(clientX, clientY) {
+    if (!lassoing) return;
+    const pt = pointFromClient(clientX, clientY, 0.5);
+    const last = lassoPts.length ? lassoPts[lassoPts.length - 1] : null;
+    if (last && Math.abs(last.x - pt.x) < 0.01 && Math.abs(last.y - pt.y) < 0.01) return;
+    lassoPts.push(pt);
+    drawLasso();
+  }
+  function edgeAutoScrollTick(ts) {
+    edgeAutoRAF = 0;
+    if (!autoExtend) return;
+    const target = activeEdgeScrollTarget();
+    if (!target) return;
+    const v = edgeScrollVector();
+    if (!v.x && !v.y) return;
+    const dt = edgeAutoLastT ? Math.min(2.5, Math.max(0.4, (ts - edgeAutoLastT) / 16.667)) : 1;
+    edgeAutoLastT = ts;
+    const dx = v.x * dt, dy = v.y * dt;
+    const beforeL = canvasArea.scrollLeft, beforeT = canvasArea.scrollTop;
+    canvasArea.scrollLeft = beforeL + dx;
+    canvasArea.scrollTop = beforeT + dy;
+    let movedX = Math.abs(canvasArea.scrollLeft - beforeL) > 0.01;
+    let movedY = Math.abs(canvasArea.scrollTop - beforeT) > 0.01;
+    if ((dx > 0 && !movedX) || (dy > 0 && !movedY)) {
+      // 到了旧纸张/旧跑道尽头：按视口兜底加纸后再试一次（到硬上限时由 ensure 给出提示）。
+      if (ensureInfiniteExtent({ intentX: dx > 0 && !movedX, intentY: dy > 0 && !movedY })) {
+        canvasArea.scrollLeft = beforeL + dx;
+        canvasArea.scrollTop = beforeT + dy;
+        movedX = Math.abs(canvasArea.scrollLeft - beforeL) > 0.01;
+        movedY = Math.abs(canvasArea.scrollTop - beforeT) > 0.01;
+      }
+    }
+    if (!movedX && !movedY) return;   // 硬上限或无处可滚：不空转，等下一次指针移动再尝试
+    if (target.kind === 'stroke') appendActiveStrokePoint(edgePointer.x, edgePointer.y);
+    else if (target.kind === 'lasso') appendActiveLassoPoint(edgePointer.x, edgePointer.y);
+    if (activeEdgeScrollTarget()) {
+      const v2 = edgeScrollVector();
+      if (v2.x || v2.y) edgeAutoRAF = requestAnimationFrame(edgeAutoScrollTick);
+    }
+  }
+  window.addEventListener('blur', () => { stopEdgeAutoScroll(); });
 
   // 选区描边 / 套索轨迹画在 overlay 上时是逻辑坐标，而 overlay 受 paper-wrap 的 CSS scale 影响；
   // 画布 backing 按自适应比例放大（见 sizeBackingCanvas），setTransform 负责逻辑→设备像素，
@@ -1403,16 +1633,22 @@
     activeStroke = { tool: currentTool, color: currentColor, size: brushSize, points: [pt] };
     strokes().push(activeStroke);
     if (currentTool === 'highlighter') redraw(); else drawStroke(activeStroke);
+    edgePointer.x = e.clientX; edgePointer.y = e.clientY;
   });
   board.addEventListener('pointermove', e => {
     if (gesture) return;
     if (selDrag) { if (e.pointerId === selDrag.pointerId) updateSelectionTransform(e); return; }
     if (lassoing) {
-      if (e.pointerId === lassoPointerId) { lassoPts.push(pointFromEvent(e)); drawLasso(); }
+      if (e.pointerId === lassoPointerId) {
+        edgePointer.x = e.clientX; edgePointer.y = e.clientY;
+        lassoPts.push(pointFromEvent(e)); drawLasso();
+        scheduleEdgeAutoScroll();
+      }
       return;
     }
     if (!drawing) { updateSelectionHoverCursor(e); return; }
     if (e.pointerId !== activeStrokePointerId) return;
+    edgePointer.x = e.clientX; edgePointer.y = e.clientY;
     const pt = pointFromEvent(e);
     let grew = false;
     if (autoExtend && activeStroke && activeStroke.tool !== 'eraser') {
@@ -1422,6 +1658,7 @@
     }
     activeStroke.points.push(pt);
     if (grew) redraw(); else drawSegment(activeStroke, activeStroke.points.length - 1);
+    scheduleEdgeAutoScroll();
   });
   function drawSegment(s, i) {
     if (i <= 0) return;
@@ -1438,6 +1675,7 @@
   function endStroke(e) {
     if (!drawing) return;
     if (e && e.pointerId !== undefined && e.pointerId !== activeStrokePointerId) return;
+    stopEdgeAutoScroll();
     drawing = false;
     activeStroke = null;
     activeStrokePointerId = null;
@@ -1470,6 +1708,7 @@
     lassoPointerId = e.pointerId;
     lassoPointerType = e.pointerType || 'mouse';
     lassoPts = [pointFromEvent(e)];
+    edgePointer.x = e.clientX; edgePointer.y = e.clientY;
     try { board.setPointerCapture(e.pointerId); } catch (err) {}
     drawLasso();
   }
@@ -1498,6 +1737,7 @@
   }
   function finishLasso() {
     if (!lassoing) return;
+    stopEdgeAutoScroll();
     lassoing = false;
     lassoPointerId = null; lassoPointerType = '';
     const poly = lassoPts;
@@ -4375,9 +4615,24 @@
     set('status-bg', bgNames[pageBgOf(curPage())] || '横线纸');
     const sbg = document.getElementById('status-bg');
     if (sbg) sbg.title = '纸张 ' + pageWidth(curPage()) + ' × ' + pageHeight(curPage()) + ' px';
-    set('status-size', pageWidth(curPage()) + ' × ' + pageHeight(curPage()) + ' px');
     const ssz = document.getElementById('status-size');
-    if (ssz) ssz.title = '当前页纸张大小（逻辑像素）；最大 ' + PAGE_MAX_W + ' × ' + PAGE_MAX_H + ' px';
+    const wNow = pageWidth(curPage()), hNow = pageHeight(curPage());
+    if (autoExtend) {
+      // 无限画布模式：当前尺寸只是“已经铺好的纸”，不是上限。
+      set('status-size', '∞ 无限画布 · ' + wNow + ' × ' + hNow);
+      if (ssz) {
+        ssz.classList.add('infinite');
+        ssz.title = '无限画布：滚轮/滚动条/触控板滚动或书写到右/下边缘会自动继续加纸；当前已铺 ' +
+          wNow + ' × ' + hNow + ' px，实用上限 ' + PAGE_MAX_W + ' × ' + PAGE_MAX_H + ' px';
+      }
+    } else {
+      set('status-size', wNow + ' × ' + hNow + ' px');
+      if (ssz) {
+        ssz.classList.remove('infinite');
+        ssz.title = '当前页纸张大小（逻辑像素）；自动延伸已关闭（视图 → 页面设置可开启）；最大 ' +
+          PAGE_MAX_W + ' × ' + PAGE_MAX_H + ' px';
+      }
+    }
     set('status-ai', aiOn ? 'AI 已启用' : 'AI 已关闭');
     const t = pageTitle(pageIndex);
     set('page-tab', t);
@@ -4489,6 +4744,7 @@
     applyPageStyle();
     resize();   // 按当前页的宽高/颜色/背景重设画布；内容坐标保持不变
     centerPaper();   // 翻页/应用设置后重新水平居中（自动延伸过程中不会重新居中）
+    markLayoutChange();   // 翻页时滚动位置被钳制不算用户滚动
     renderNBSelect(); renderSectionTree(); renderPageList(); updateStatus();
     refreshNotebookAIPanels();
     renderTexts(); renderCards();
@@ -4774,11 +5030,40 @@
     if (!selectedIdx.size) { alert('请先用套索工具圈选手写内容'); return; }
     showSelMenu();
   };
-  document.getElementById('btn-ai-send').onclick = () => {
+  // 底部提问/补充要求：有选区时问选区；没有选区时问当前页（只发当前页，不涉及其它页）。
+  // 允许空文本发送：等价于让 AI 解释选区或当前页。
+  function sendAICustom() {
     if (!aiOn) return;
-    if (!selectedIdx.size) { alert('请先用套索工具圈选手写内容'); return; }
-    askAI(document.getElementById('ai-custom').value.trim(), true, 'explain');
-  };
+    const input = document.getElementById('ai-custom');
+    if (!input) return;
+    const text = input.value.trim();
+    if (selectedIdx.size) {
+      input.value = '';
+      askAI(text, true, 'explain');
+      input.focus();
+      return;
+    }
+    const cap = capturePageForAI();
+    if (!cap.hasContent) {
+      alert('当前页没有可发送的手写内容或文字：请先书写或输入文字，或先用套索圈选要问的内容');
+      return;
+    }
+    input.value = '';
+    askAI(text, false, 'explain', cap.image);
+    input.focus();
+  }
+  document.getElementById('btn-ai-send').onclick = sendAICustom;
+  (function bindAICustomEnter() {
+    const input = document.getElementById('ai-custom');
+    if (!input) return;
+    input.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' || e.shiftKey) return;
+      // 输入法组合期间的 Enter（选词/确认）不能当成发送，避免中文输入法误触
+      if (e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      sendAICustom();
+    });
+  })();
 
   // 把选区单独渲染成白底图片（只含选中的笔迹/文字）
   function captureSelection() {
@@ -4817,15 +5102,19 @@
     return c.toDataURL('image/png');
   }
 
-  function captureRegion() {
+  function capturePageForAI() {
     // 白底（不含横线底纹）渲染当前页的笔迹 + 文字（含富文本），再裁剪到有内容的区域。
+    // 返回 { image, hasContent }：hasContent 根据实际渲染像素判断，避免把空白页面发给 AI。
     const d = exportDprForPage(curPage());
     const exportCanvas = renderPageToCanvas(curPage(), {
       dpr: d, background: 'white', cards: false, useLiveBoard: true
     });
-    return cropToContent(exportCanvas, d);
+    return cropToContent(exportCanvas, d, true);
   }
-  function cropToContent(canvas, renderDpr) {
+  function captureRegion() {
+    return capturePageForAI().image;
+  }
+  function cropToContent(canvas, renderDpr, withInfo) {
     const ctx2 = canvas.getContext('2d');
     const w = canvas.width, h = canvas.height;
     const data = ctx2.getImageData(0,0,w,h).data;
@@ -4835,20 +5124,36 @@
       const r=data[i],g=data[i+1],b=data[i+2];
       if (r<230||g<230||b<230){ found=true; if(x<minX)minX=x; if(x>maxX)maxX=x; if(y<minY)minY=y; if(y>maxY)maxY=y; }
     }
-    if(!found) return canvas.toDataURL('image/png');
+    if(!found) {
+      const emptyImage = canvas.toDataURL('image/png');
+      return withInfo ? { image: emptyImage, hasContent: false } : emptyImage;
+    }
     const pad=Math.round(40 * (renderDpr || dprPad()));
     minX=Math.max(0,minX-pad); minY=Math.max(0,minY-pad); maxX=Math.min(w,maxX+pad); maxY=Math.min(h,maxY+pad);
     const out=document.createElement('canvas');
     out.width=maxX-minX; out.height=maxY-minY;
     out.getContext('2d').drawImage(canvas,minX,minY,out.width,out.height,0,0,out.width,out.height);
-    return out.toDataURL('image/png');
+    const image = out.toDataURL('image/png');
+    return withInfo ? { image, hasContent: true } : image;
   }
   function dprPad(){ return window.devicePixelRatio||1; }
 
-  async function askAI(customText, useSelection = false, action = '') {
+  async function askAI(customText, useSelection = false, action = '', preImage = null) {
     const selBox = useSelection ? selectionBounds() : null;   // 结果卡片“插入”按钮定位到原选区
-    const img = useSelection ? captureSelection() : captureRegion();
-    if (!img) { alert('请先用套索工具圈选内容'); return; }
+    let img = preImage;
+    if (!img) {
+      if (useSelection) {
+        img = captureSelection();
+      } else {
+        const cap = capturePageForAI();
+        if (!cap.hasContent) {
+          alert('当前页没有可发送的手写内容或文字：请先书写或输入文字，或先用套索圈选要问的内容');
+          return;
+        }
+        img = cap.image;
+      }
+    }
+    if (!img) { alert(useSelection ? '请先用套索工具圈选内容' : '当前页没有可发送的手写内容或文字'); return; }
     const card = addAICard('识别中…', 'pending', '✨');
     try {
       const body = { image: img, action };
@@ -7613,7 +7918,29 @@
       boardW: board.width, boardH: board.height, overlayW: overlay.width, overlayH: overlay.height,
       boardScale: boardBackingScale, dpr: window.devicePixelRatio || 1,
       contentBounds: pageContentBounds(curPage()),
-      toast: (() => { const t = document.getElementById('page-toast'); return t && !t.classList.contains('hidden') ? t.textContent : ''; })()
+      toast: (() => { const t = document.getElementById('page-toast'); return t && !t.classList.contains('hidden') ? t.textContent : ''; })(),
+      // 无限画布（滚动延伸 / 边缘自动滚动 / 连续性外观）的只读状态
+      infinite: {
+        on: autoExtend,
+        bodyClass: document.body.classList.contains('auto-extend-on'),
+        seamW: paperSeam ? paperSeam.offsetWidth : 0,
+        seamH: paperSeam ? paperSeam.offsetHeight : 0,
+        seamDisplay: paperSeam ? getComputedStyle(paperSeam).display : '',
+        paperBorderRight: getComputedStyle(paperWrap).borderRightColor,
+        paperBorderBottom: getComputedStyle(paperWrap).borderBottomColor,
+        paperShadow: getComputedStyle(paperWrap).boxShadow,
+        runwayW: runway ? runway.offsetWidth : 0,
+        runwayH: runway ? runway.offsetHeight : 0,
+        triggerCss: SCROLL_EXTEND_TRIGGER,
+        edgeZone: EDGE_SCROLL_ZONE,
+        edgeScrollActive: !!edgeAutoRAF,
+        busy: infiniteExtendBusy,
+        suppressUntil: scrollExtendSuppressUntil,
+        scrollLeft: canvasArea.scrollLeft, scrollTop: canvasArea.scrollTop,
+        scrollWidth: canvasArea.scrollWidth, scrollHeight: canvasArea.scrollHeight,
+        clientWidth: canvasArea.clientWidth, clientHeight: canvasArea.clientHeight,
+        statusSize: (document.getElementById('status-size') || {}).textContent || ''
+      }
     }),
   };
   async function boot() {
@@ -7623,6 +7950,7 @@
       '2. 拖动选区框可移动，拖角点缩放，拖顶部圆点旋转；Esc 取消选择<br>' +
       '3. 在弹出菜单里选择：识别内容 / 解释 / 英语联想 / 画函数 / 转为文字 / 转为公式<br>' +
       '4. 结果和花费显示在这里<br>' +
+      '5. 也可以在下方输入框直接提问（回车发送）：有选区时问选区，没有选区时问当前页（只发送当前页，不含其它页）<br>' +
       '首次使用请点右上【设置】填 DeepSeek API Key。</div>';
     applyBg();
     applyAIToggle();

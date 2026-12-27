@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """把 MathPix 返回的 LaTeX 解析成：函数图像 / 行列式，并渲染成图片。"""
 import io
+import math
 import re
 
 import matplotlib
@@ -12,6 +13,7 @@ import sympy as sp
 
 X = sp.Symbol("x")
 Y = sp.Symbol("y")
+T = sp.Symbol("t")
 
 
 # ---------- LaTeX 清洗 ----------
@@ -67,6 +69,15 @@ def latex_expr_to_python(s: str) -> str:
     s = s.strip()
     s = s.replace(r"\left", "").replace(r"\right", "")
     s = re.sub(r"\\begin\{[^}]*\}|\\end\{[^}]*\}", "", s)
+    # LaTeX 乘号 / 间距命令
+    s = s.replace(r"\cdot", "*").replace(r"\times", "*")
+    s = re.sub(r"\\[,;:! ]", " ", s)
+    s = re.sub(r"\\(?:quad|qquad)\b", " ", s)
+    s = re.sub(r"\\(?:displaystyle|textstyle)\b", "", s)
+    # \sin t 这类省略括号的写法补上括号，避免去空格后变成 "sint"
+    s = re.sub(
+        r"\\(sin|cos|tan|arcsin|arccos|arctan|ln|log|exp|sqrt)\s+([A-Za-z])",
+        r"\1(\2)", s)
     s = re.sub(r"\\(?:sin|cos|tan|arcsin|arccos|arctan|ln|log|exp|sqrt)", lambda m: m.group(0)[1:], s)
     s = s.replace(r"\pi", "pi").replace(r"\e", "E")
 
@@ -139,6 +150,334 @@ def parse_implicit(latex: str):
     if expr.free_symbols - {X, Y} or not (expr.free_symbols & {X, Y}):
         return None
     return expr
+
+
+# ---------- 参数方程 x=f(t), y=g(t) ----------
+def _sympy_locals(extra=None):
+    local = {
+        "sin": sp.sin, "cos": sp.cos, "tan": sp.tan,
+        "arcsin": sp.asin, "arccos": sp.acos, "arctan": sp.atan,
+        "ln": sp.log, "log": sp.log, "exp": sp.exp, "sqrt": sp.sqrt,
+        "pi": sp.pi, "E": sp.E, "t": T,
+    }
+    if extra:
+        local.update(extra)
+    return local
+
+
+def _normalize_param_text(text: str) -> str:
+    r"""参数方程文本归一化：去掉 $ / 围栏 / \left \right，统一不等号与乘号。"""
+    s = str(text or "").strip()
+    s = re.sub(r"^```[A-Za-z]*\s*", "", s)
+    s = re.sub(r"\s*```$", "", s).strip()
+    s = s.replace("$$", "").replace("$", "")
+    s = re.sub(r"\\left|\\right", "", s)
+    s = s.replace("，", ",").replace("；", ";").replace("：", ":")
+    s = s.replace("∈", r" \in ")
+    s = s.replace("≤", "<=").replace("⩽", "<=").replace("≥", ">=").replace("⩾", ">=")
+    s = s.replace("−", "-").replace("–", "-").replace("—", "-").replace("－", "-")
+    s = s.replace("，", ",").replace("（", "(").replace("）", ")")
+    # cases / aligned 环境：行分隔 \\ 变成 ;
+    s = re.sub(r"\\begin\{[A-Za-z*]+\}(?:\{[^}]*\})?", "", s)
+    s = re.sub(r"\\end\{[A-Za-z*]+\}", "", s)
+    s = s.replace("\\\\", ";")
+    # 去掉外层花括号/大括号标记
+    s = s.replace(r"\{", "").replace(r"\}", "")
+    s = s.replace(r"\cdot", "*").replace(r"\times", "*")
+    s = re.sub(r"\\[,;:! ]", " ", s)
+    s = re.sub(r"\\(?:quad|qquad)\b", " ", s)
+    s = re.sub(r"\\(?:displaystyle|textstyle)\b", "", s)
+    return s.strip()
+
+
+def _strip_optional_braces(s: str) -> str:
+    """去掉包裹整个表达式的成对花括号/圆括号（仅一层）。"""
+    s = s.strip()
+    for _ in range(2):
+        s = s.strip()
+        if len(s) > 2 and s[0] == "{" and s[-1] == "}":
+            depth = 0
+            balanced = True
+            for i, ch in enumerate(s):
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0 and i != len(s) - 1:
+                        balanced = False
+                        break
+            if balanced:
+                s = s[1:-1]
+                continue
+        break
+    return s
+
+
+def _split_param_parts(s: str):
+    """在顶层（圆/花括号之外）按 , ; 或换行切分参数方程片段。"""
+    parts, cur = [], []
+    depth = 0
+    for ch in s:
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth = max(0, depth - 1)
+        if depth == 0 and ch in ",;\n":
+            if "".join(cur).strip():
+                parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if "".join(cur).strip():
+        parts.append("".join(cur).strip())
+    return parts
+
+
+def _param_number(text: str, local=None):
+    """把范围端点解析成有限浮点数；失败返回 None。"""
+    try:
+        py = latex_expr_to_python(str(text).strip())
+        py = py.replace(" ", "")
+        expr = sp.sympify(py, locals=local or _sympy_locals())
+        if expr.free_symbols:
+            return None
+        val = float(sp.N(expr))
+        return val if math.isfinite(val) else None
+    except Exception:
+        return None
+
+
+def _extract_t_range(s: str):
+    """从文本中提取 t 的范围，返回 (tlo, thi, 去掉范围后的文本, 是否显式给出)。"""
+    le = r"(?:<=|\\le(?:q)?|\\leqslant)"
+
+    def parse_span(lo_txt, hi_txt):
+        lo = _param_number(lo_txt)
+        hi = _param_number(hi_txt)
+        if lo is None or hi is None or not (hi > lo):
+            return None
+        return lo, hi
+
+    # 形式 1：t ∈ [a, b] / t in (a,b)
+    m = re.search(
+        r"t\s*(?:\\in\b|\bin\b)\s*[\[\(]\s*([^,;\]\)]+?)\s*,\s*([^,;\]\)]+?)\s*[\]\)]",
+        s)
+    if m:
+        got = parse_span(m.group(1), m.group(2))
+        if got:
+            return got[0], got[1], (s[:m.start()] + " " + s[m.end():]).strip(), True
+
+    # 形式 2：a ≤ t ≤ b / a <= t <= b / a \le t \le b
+    m = re.search(
+        r"(?:^|[;,\s])([^,;=<>()\[\]{}]+?)\s*" + le + r"\s*t\s*" + le +
+        r"\s*([^,;=<>()\[\]{}]+)", s)
+    if m:
+        got = parse_span(m.group(1), m.group(2))
+        if got:
+            return got[0], got[1], (s[:m.start()] + " " + s[m.end():]).strip(), True
+    return None, None, s, False
+
+
+def _uses_trig(*exprs) -> bool:
+    trig = (sp.sin, sp.cos, sp.tan, sp.asin, sp.acos, sp.atan)
+    return any(e.has(f) for e in exprs for f in trig)
+
+
+def parse_parametric(text):
+    """解析参数方程，返回 (x_expr, y_expr, tlo, thi) 或 None。
+
+    支持 ``x=t-t^3, y=1-t^4``、``x = sin(t); y = cos(t)``、cases 环境，
+    以及 ``t∈[a,b]``、``t \\in [a,b]``、``-2≤t≤2`` 等范围写法。
+    未给出范围时：含三角函数的默认 [-2π, 2π]，其余默认 [-2.5, 2.5]。
+    """
+    s = _normalize_param_text(text)
+    if not s or "=" not in s:
+        return None
+    tlo, thi, s, explicit = _extract_t_range(s)
+    s = _strip_optional_braces(s)
+    parts = _split_param_parts(s)
+    found = {}
+    for part in parts:
+        p = part.strip()
+        m = re.match(r"^([xy])(?:\(\s*t\s*\))?\s*=\s*(.+)$", p, re.S)
+        if not m:
+            continue
+        name, rhs = m.group(1), m.group(2).strip()
+        rhs = _strip_optional_braces(rhs)
+        if not rhs:
+            return None
+        py = latex_expr_to_python(rhs)
+        try:
+            expr = sp.sympify(py, locals=_sympy_locals())
+        except Exception:
+            return None
+        if expr.free_symbols - {T}:
+            return None
+        found[name] = expr
+    if "x" not in found or "y" not in found:
+        return None
+    # 允许没有任何其它未识别片段；有未识别片段也不影响两个主方程（模型可能顺带写解释）
+    xe, ye = found["x"], found["y"]
+    if not explicit:
+        if _uses_trig(xe, ye):
+            tlo, thi = float(-2 * sp.pi), float(2 * sp.pi)
+        else:
+            tlo, thi = -2.5, 2.5
+    return xe, ye, float(tlo), float(thi)
+
+
+def _robust_limits(values):
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v)]
+    if not v.size:
+        return None
+    lo, hi = float(np.min(v)), float(np.max(v))
+    if hi - lo > 60:
+        lo, hi = (float(x) for x in np.percentile(v, [2, 98]))
+    if hi - lo < 1e-9:
+        lo, hi = lo - 1.0, hi + 1.0
+    pad = (hi - lo) * 0.08
+    return lo - pad, hi + pad
+
+
+def _format_t_bound(value: float) -> str:
+    """把 t 端点格式化成适合标题/说明的短形式（如 -2.5 → -5/2，2π → 2\\pi）。"""
+    try:
+        v = float(value)
+        if v and math.isclose(v / math.pi, round(v / math.pi), rel_tol=1e-9, abs_tol=1e-9):
+            k = int(round(v / math.pi))
+            if k == 1:
+                return r"\pi"
+            if k == -1:
+                return r"-\pi"
+            return r"%d\pi" % k
+        frac = sp.Rational(v).limit_denominator(20)
+        if abs(float(frac) - v) < 1e-9:
+            return sp.latex(frac)
+    except Exception:
+        pass
+    return "%g" % float(value)
+
+
+def render_parametric(x_expr, y_expr, tlo, thi, samples=2000):
+    """渲染参数曲线，返回 (BytesIO, "x=..., y=...")。非有限点会被跳过而不连线。"""
+    if not (float(thi) > float(tlo)):
+        raise ValueError("t 的范围无效")
+    fx = sp.lambdify(T, x_expr, "numpy")
+    fy = sp.lambdify(T, y_expr, "numpy")
+    ts = np.linspace(float(tlo), float(thi), int(samples))
+    with np.errstate(all="ignore"):
+        xs = np.asarray(fx(ts), dtype=float)
+        ys = np.asarray(fy(ts), dtype=float)
+    if xs.ndim == 0:
+        xs = np.full_like(ts, float(xs))
+    if ys.ndim == 0:
+        ys = np.full_like(ts, float(ys))
+    xs, ys = np.broadcast_arrays(xs, ys)
+    ok = np.isfinite(xs) & np.isfinite(ys)
+    if not ok.any():
+        raise ValueError("参数方程在给定范围内没有有限的取值")
+
+    fig, ax = plt.subplots(figsize=(7.2, 5.0), dpi=150)
+    try:
+        # 遇到 NaN/Inf 就断开，避免跨过不连续点画出一条假线
+        start = None
+        for i, good in enumerate(ok):
+            if good and start is None:
+                start = i
+            elif not good and start is not None:
+                ax.plot(xs[start:i], ys[start:i], color="#2563eb", lw=2.2)
+                start = None
+        if start is not None:
+            ax.plot(xs[start:], ys[start:], color="#2563eb", lw=2.2)
+
+        xlim = _robust_limits(xs[ok])
+        ylim = _robust_limits(ys[ok])
+        if xlim:
+            ax.set_xlim(*xlim)
+        if ylim:
+            ax.set_ylim(*ylim)
+        if xlim and ylim:
+            xr, yr = xlim[1] - xlim[0], ylim[1] - ylim[0]
+            if xr > 0 and yr > 0 and 1 / 4 <= xr / yr <= 4:
+                ax.set_aspect("equal", adjustable="box")
+        ax.axhline(0, color="black", lw=0.8)
+        ax.axvline(0, color="black", lw=0.8)
+        ax.grid(True, alpha=0.3)
+        ax.set_title(
+            r"$x=%s,\ y=%s,\ t\in[%s,%s]$" % (
+                sp.latex(x_expr), sp.latex(y_expr),
+                _format_t_bound(tlo), _format_t_bound(thi)),
+            fontsize=13)
+        fig.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", bbox_inches="tight", facecolor="white")
+    finally:
+        plt.close(fig)
+    buf.seek(0)
+    return buf, r"x=%s,\ y=%s" % (sp.latex(x_expr), sp.latex(y_expr))
+
+
+# ---------- 渲染：离散点列表（AI 有时会用点列代替参数方程） ----------
+_POINT_RE = re.compile(
+    r"[\(\[]\s*([^,()\[\];]+?)\s*,\s*([^,()\[\];]+?)\s*[\)\]]")
+
+
+def parse_points(text):
+    """解析 [(x,y), (x,y), ...] 形式的点列，返回 (xs, ys) 或 None。"""
+    s = _normalize_param_text(text)
+    if not s:
+        return None
+    matches = list(_POINT_RE.finditer(s))
+    if len(matches) < 2:
+        return None
+    # 去掉点对后剩余部分只能是分隔符、括号或少量标题性文字
+    rest = _POINT_RE.sub(" ", s)
+    rest = re.sub(r"[\s,;:，；：{}\[\]()]+", "", rest)
+    for _ in range(3):
+        rest = re.sub(r"^(?:取点|描点|点列|点|坐标|points?|plot|graph|大致画出|大致图像|图像|的|如下)",
+                      "", rest, flags=re.I)
+    if rest:
+        return None
+    xs, ys = [], []
+    for m in matches:
+        x = _param_number(m.group(1))
+        y = _param_number(m.group(2))
+        if x is None or y is None:
+            return None
+        xs.append(x)
+        ys.append(y)
+    return np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
+
+
+def render_points(xs, ys) -> io.BytesIO:
+    """把离散点连成折线并标出数据点。"""
+    xs = np.asarray(xs, dtype=float)
+    ys = np.asarray(ys, dtype=float)
+    ok = np.isfinite(xs) & np.isfinite(ys)
+    if not ok.any():
+        raise ValueError("点列里没有有限数值")
+    xs, ys = xs[ok], ys[ok]
+    fig, ax = plt.subplots(figsize=(7.2, 5.0), dpi=150)
+    try:
+        ax.plot(xs, ys, color="#2563eb", lw=1.6, marker="o", markersize=4)
+        xlim = _robust_limits(xs)
+        ylim = _robust_limits(ys)
+        if xlim:
+            ax.set_xlim(*xlim)
+        if ylim:
+            ax.set_ylim(*ylim)
+        ax.axhline(0, color="black", lw=0.8)
+        ax.axvline(0, color="black", lw=0.8)
+        ax.grid(True, alpha=0.3)
+        ax.set_title("%d points" % len(xs), fontsize=13)
+        fig.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", bbox_inches="tight", facecolor="white")
+    finally:
+        plt.close(fig)
+    buf.seek(0)
+    return buf
 
 
 # ---------- 渲染：行列式 ----------
@@ -299,7 +638,8 @@ def render_latex(latex: str, fontsize: int = 24, dpi: int = 160, color: str = "#
 
 def process(text: str, xmin=None, xmax=None, ymin=None, ymax=None):
     """返回 (kind, image_buffer, info)。kind: determinant / matrix / function / unknown
-    xmin/xmax/ymin/ymax 可选，指定函数/隐式图像的坐标范围。"""
+    xmin/xmax/ymin/ymax 可选，指定函数/隐式图像的坐标范围。
+    也支持参数方程 x=f(t), y=g(t)（t 的范围写在表达式里，缺省自动选择）。"""
     latex = clean_latex(text)
     if not latex:
         return "unknown", None, "空结果"
@@ -326,6 +666,29 @@ def process(text: str, xmin=None, xmax=None, ymin=None, ymax=None):
         kind = "determinant" if is_det else "matrix"
         info = (str(value) if is_det else "矩阵") + "\n" + latex
         return kind, buf, info
+
+    # 参数方程：x=f(t), y=g(t) [t∈[a,b]]。放在显式函数/隐式方程之前，
+    # 因为这类文本包含两个等号和自由变量 t，显式/隐式解析都处理不了。
+    param = parse_parametric(text)
+    if param is not None:
+        xe, ye, tlo, thi = param
+        try:
+            buf, _label = render_parametric(xe, ye, tlo, thi)
+            info = ("参数方程 x=%s, y=%s, t∈[%s, %s]\n解析: %s"
+                    % (sp.latex(xe), sp.latex(ye), ("%g" % tlo), ("%g" % thi), latex))
+            return "function", buf, info
+        except Exception as e:
+            return "unknown", None, "参数方程渲染失败: %s" % e
+
+    # 离散点列：[(x,y), ...]（仅在没有两个变量的表达式时兜底）
+    pts = parse_points(text)
+    if pts is not None:
+        try:
+            buf = render_points(pts[0], pts[1])
+            info = "描点图（%d 个点）\n解析: %s" % (len(pts[0]), latex)
+            return "function", buf, info
+        except Exception as e:
+            return "unknown", None, "点列渲染失败: %s" % e
 
     expr, py = parse_expr(latex)
     if expr is not None:

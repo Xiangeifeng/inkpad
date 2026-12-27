@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """InkPad 本地后端：静态文件服务 + AI 代理 + 数学渲染。
-数学渲染复用 vendor/math_engine.py（numpy/matplotlib/sympy），PDF 导出用 Pillow。
+仅用 Python 标准库，数学渲染复用 vendor/math_engine.py。
 """
 import base64
 import ctypes
@@ -168,13 +168,17 @@ SYSTEM_PROMPT = r"""你是一个贴在手写笔记旁的智能助手。用户用
 {"kind": "...", "answer": "...", "render": "..."}
 
 kind 取值与规则：
-- math_function：手写的是函数或表达式。answer 简要说明；render 填表达式本身，例如 y=x^2-2x（用于画图）。
+- math_function：手写的是函数、方程或参数方程。answer 简要说明；render 填能画出图像的表达式：
+  · 显式函数：y=x^2-2x
+  · 隐式方程：x^2+y^2=1
+  · 参数方程：x=t-t^3, y=1-t^4, t∈[-2.5,2.5]（有明确范围就写上；没有范围可省略，由程序自动选取）
+  若用户要求“取点/描点/大致画出”，优先返回参数方程和 t 的范围（如 x=t-t^3, y=1-t^4, t∈[-2.5,2.5]），不要只给一串离散点。
 - math_matrix：手写的是行列式或矩阵。answer 说明识别结果；render 填 LaTeX，例如 \begin{vmatrix}a&b\\c&d\end{vmatrix}。
 - english：手写的是英语单词或短语。answer 给出：中文释义、词性、音标、2到4个同义词或反义词或词根联想、1个例句，各项之间用换行分隔。render 填空字符串。
 - chinese：手写的是中文词句或成语。answer 给出：释义、出处或用法、近义词或反义词、例句，各项之间用换行分隔。render 填空字符串。
 - other：其它任意内容（提问、涂鸦等）。answer 给出自然简短有帮助的回应。render 填空字符串。
 
-要求：answer 里需要换行时直接用真实换行；不要输出 JSON 以外任何内容；render 只有数学类才填，其余必须空字符串。"""
+要求：必须输出严格合法的 JSON。字符串里需要换行时必须写成转义的 \n（反斜杠加 n），不能直接输出真实换行；字符串里的双引号必须写成 \"。不要输出 JSON 以外任何内容（包括 Markdown 代码块）。render 只有数学类才填，其余必须空字符串。"""
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -306,26 +310,165 @@ def migrate_config_secret():
         return True
 
 
+def _normalize_ai_result(obj):
+    """把解析出的 dict 规范成稳定字段；答案/表达式必须是字符串，避免前端 escapeHtml 崩溃。"""
+    if not isinstance(obj, dict):
+        return None
+    for key in ("kind", "answer", "render"):
+        value = obj.get(key)
+        if key == "answer" and isinstance(value, list) and all(isinstance(x, str) for x in value):
+            value = "\n".join(value)
+        elif value is None:
+            value = ""
+        elif not isinstance(value, str):
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False)
+            else:
+                value = str(value)
+        obj[key] = value
+    if not obj["kind"].strip():
+        obj["kind"] = "other"
+    return obj
+
+
+def _strip_code_fences(text):
+    s = str(text or "").strip().lstrip("\ufeff")
+    s = re.sub(r"^```[A-Za-z0-9_-]*\s*\n?", "", s)
+    s = re.sub(r"\n?\s*```\s*$", "", s).strip()
+    return s.strip()
+
+
+def _repair_truncated_json(text):
+    """尽量补全被截断的 JSON（字符串中间截断 / 缺少右括号），补不了返回 None。"""
+    s = str(text or "").strip()
+    if not s.startswith("{"):
+        return None
+    out, stack, in_str, esc = [], [], False, False
+    for ch in s:
+        out.append(ch)
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if not stack:
+                return None
+            stack.pop()
+    if esc:
+        out.pop()
+    if in_str:
+        out.append('"')
+    candidate = "".join(out).rstrip()
+    # 截断在逗号/冒号或残缺键名后面：去掉这些残片再补括号
+    while True:
+        prev = candidate
+        candidate = re.sub(r"[,:]\s*$", "", candidate).rstrip()
+        candidate = re.sub(r",\s*\"[^\"\\]*\"\s*:\s*$", "", candidate).rstrip()
+        if candidate == prev:
+            break
+    # 重新统计未闭合括号（上一步可能删掉了尾部残片）
+    stack, in_str, esc = [], False, False
+    for ch in candidate:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if not stack:
+                return None
+            stack.pop()
+    if in_str:
+        candidate += '"'
+    for opener in reversed(stack):
+        candidate += "}" if opener == "{" else "]"
+    return candidate
+
+
 def parse_json(text):
-    text = (text or "").strip()
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
-    try:
-        obj = json.loads(text)
-        if isinstance(obj, dict):
-            obj.setdefault("kind", "other")
-            obj.setdefault("answer", "")
-            obj.setdefault("render", "")
-            return obj
-    except Exception:
-        pass
+    """宽松解析模型返回的 JSON：容忍真实换行、代码围栏、前后解释文字和尾部多余文本。"""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip().lstrip("\ufeff")
+    if not raw:
+        return None
+    candidates = []
+
+    def add(cand):
+        cand = (cand or "").strip()
+        if cand and cand not in candidates:
+            candidates.append(cand)
+
+    add(raw)
+    add(_strip_code_fences(raw))
+    # 任意位置的 fenced code block（模型可能先写一句解释再给 JSON）
+    for m in re.finditer(r"```[A-Za-z0-9_-]*\s*([\s\S]*?)```", raw):
+        add(m.group(1))
+        add(_strip_code_fences(m.group(1)))
+    first, last = raw.find("{"), raw.rfind("}")
+    if first >= 0:
+        add(raw[first:])
+        if last > first:
+            add(raw[first:last + 1])
+
+    for cand in candidates:
+        for strict in (True, False):
+            try:
+                parsed = json.loads(cand, strict=strict)
+            except Exception:
+                continue
+            obj = _normalize_ai_result(parsed)
+            if obj is not None:
+                return obj
+        # 从任意 "{" 开始 raw_decode：忽略前缀说明，也忽略对象后面的尾部文字
+        decoder = json.JSONDecoder(strict=False)
+        for i, ch in enumerate(cand):
+            if ch != "{":
+                continue
+            try:
+                parsed, _end = decoder.raw_decode(cand, i)
+            except Exception:
+                continue
+            obj = _normalize_ai_result(parsed)
+            if obj is not None:
+                return obj
+
+    # 最后兜底：补全被截断的 JSON
+    for cand in candidates:
+        repaired = _repair_truncated_json(cand)
+        if not repaired:
+            continue
+        for strict in (True, False):
+            try:
+                parsed = json.loads(repaired, strict=strict)
+            except Exception:
+                continue
+            obj = _normalize_ai_result(parsed)
+            if obj is not None:
+                return obj
     return None
 
 
 ACTION_PROMPTS = {
-    "recognize": "请准确识别图中的手写内容并说明它是什么。若是数学题/公式，按数学类回答并给出 LaTeX render。",
-    "explain": "请详细讲解图中内容：它是什么、为什么、怎么用。若是公式或题目，逐步说明解法。",
+    "recognize": "请准确识别图中的手写内容并说明它是什么。若是数学题/公式，按数学类回答并给出可绘制的 render（显式/隐式函数用 LaTeX，参数方程写成 x=…, y=…, t∈[a,b]）。",
+    "explain": "请详细讲解图中内容：它是什么、为什么、怎么用。若是公式或题目，逐步说明解法；若内容可画图（含参数方程 x=f(t), y=g(t)），在 render 里给出可绘制的表达式和参数范围。",
     "translate": "图中是英语内容。请给出中文释义、词性、音标、同义词/反义词/词根联想和例句。",
-    "function": "图中是函数/方程或矩阵。请把表达式放到 render 字段：显式函数如 y=x^2-2x，隐式方程如 x^2+y^2=1 也直接写等号形式，行列式写 LaTeX 如 \\begin{vmatrix}a&b\\\\c&d\\end{vmatrix}；answer 简要说明。",
+    "function": "图中是函数/方程或矩阵。请把表达式放到 render 字段：显式函数如 y=x^2-2x，隐式方程如 x^2+y^2=1，参数方程写成 x=t-t^3, y=1-t^4, t∈[-2.5,2.5]（t 的范围可省），行列式写 LaTeX 如 \\begin{vmatrix}a&b\\\\c&d\\end{vmatrix}；answer 简要说明。若用户要求“取点/描点/大致画出”，请优先返回参数方程和 t 范围，不要只列离散点。JSON 字符串内的换行必须写成 \\n。",
     "to_text": "请把图中的手写内容忠实转写成纯文本，只放进 answer 字段：按阅读顺序保留原文、换行和标点，不要解释、不要补充、不要翻译；kind 填 other，render 留空。",
     "to_formula": "图中是手写数学公式/算式。请只把它转写成标准 LaTeX 放进 render 字段（不要带 $ 定界符，不要放进代码块），answer 留空，不要任何解释；kind 填 math_function 或 math_matrix。",
 }
@@ -395,7 +538,7 @@ def call_deepseek(img_bytes, custom_text="", action=""):
         ],
         "thinking": {"type": "disabled"},
         "response_format": {"type": "json_object"},
-        "max_tokens": 700,
+        "max_tokens": 2000,
     }
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -414,11 +557,24 @@ def call_deepseek(img_bytes, custom_text="", action=""):
         return None, f"请求失败: {e}", None
     usage = data.get("usage") or {}
     if "choices" in data and data["choices"]:
-        content = data["choices"][0]["message"].get("content") or ""
+        choice = data["choices"][0] if isinstance(data["choices"][0], dict) else {}
+        message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+        content = message.get("content") or ""
+        if not isinstance(content, str):
+            content = str(content)
+        finish = str(choice.get("finish_reason") or "")
         obj = parse_json(content)
         if obj is not None:
+            if finish == "length":
+                obj["answer"] = ((obj.get("answer") or "").rstrip()
+                                 + "\n（AI 回答达到长度上限，已截断；请重试或把问题写短一些）").strip()
             return obj, None, usage
-        return None, "AI 返回无法解析: " + content[:120], usage
+        if finish == "length":
+            return None, "AI 回答被截断（达到输出长度上限），未能完整返回；请重试或把问题写短一些", usage
+        if content.strip() and not content.lstrip().startswith(("{", "[", "```")):
+            # 模型没按 JSON 返回但给了可读的纯文本：直接作为普通回答，避免整条内容被“无法解析”挡住
+            return {"kind": "other", "answer": content.strip(), "render": ""}, None, usage
+        return None, "AI 返回格式异常，无法解析；请重试", usage
     err = data.get("error")
     return None, (err.get("message") if isinstance(err, dict) else str(data))[:150], usage
 
@@ -486,8 +642,18 @@ def handle_think(handler):
         return
 
     kind = result.get("kind", "other")
+    if not isinstance(kind, str) or not kind.strip():
+        kind = "other"
     answer = result.get("answer", "")
+    if answer is None:
+        answer = ""
+    elif not isinstance(answer, str):
+        answer = str(answer)
     render = result.get("render", "")
+    if render is None:
+        render = ""
+    elif not isinstance(render, str):
+        render = json.dumps(render, ensure_ascii=False) if isinstance(render, (dict, list)) else str(render)
     image_uri = None
     # 只要给了可渲染表达式就尝试出图（不限定 kind，避免 AI 把数学内容标成 other 时静默不出图）
     want_render = bool(render) and (kind in ("math_function", "math_matrix") or action in ("function", "recognize", "explain"))
@@ -499,7 +665,11 @@ def handle_think(handler):
                 if info and answer:
                     answer = answer + "\n" + info
             else:
-                answer += "\n（未能生成图像：表达式无法解析为可绘制的函数/矩阵）"
+                reason_txt = str(info).strip() if info else ""
+                reason = reason_txt if re.search(r"(失败|空结果|无法|无效)", reason_txt) else ""
+                answer += ("\n（未能生成图像：表达式无法解析为可绘制的函数/矩阵"
+                           + ("，" + reason if reason else "")
+                           + "；支持 y=f(x)、隐式方程、参数方程 x=…, y=…, t∈[a,b]、矩阵/行列式）")
         except Exception as e:
             answer += f"\n（渲染失败：{e}）"
     elif action == "function" and not render:
